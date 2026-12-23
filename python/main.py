@@ -1,272 +1,347 @@
-#!/usr/bin/env python3
-"""Khatulistiwa Week Desk — live bot for predicted-stocks-week-01.
+"""Khatulistiwa Week Desk — five-session US equities paper bot.
 
-Five NYSE sessions (2026-12-23, 24 early close, 28, 29, 30). Each session the
-desk stages into a 35%-of-equity defensive/energy basket in five slices,
-locks profit per session, cuts a losing session early, and goes flat before
-every close. Chart/news context is a timing filter only: a broad-market
-slide defers or vetoes new slices, it never enlarges them.
-
-Sizing rationale: the one-session predecessor ran ~6.5% exposure and made
-$0.12 against a ~$17/day risk-free hurdle (MPPM -0.0425); the paid cutoff
-needed roughly $319 in that session. Spread over five splits, a steady
-+$150..190 session is the useful target, which needs real exposure: at 35%
-the basket must move about +0.5% in a session to bank the lock, while a
--0.85% basket slide hits the session stop near -$300. No leverage, no
-single-name lottery, semis avoided after the chip export-control shock.
+Strategy, in one paragraph: hold a 35%-of-equity defensive/energy basket
+(SPY/DIA/XLE/XLP/XLV/JPM/WMT) built in five staged slices per NYSE
+session, first slice 35 minutes after the open so the morning data
+reaction is already in the tape. A Yahoo SPY/QQQ tape filter can defer
+a slice or veto the whole session's entries; it never adds size. Each
+session has a hard profit lock, a trailing lock, a halve trigger and a
+stop, and the desk is flat 15 minutes before every close — including
+the early close on 24 December. Paper only, equities only.
 """
+
 import json
 import os
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
-KEY = os.environ["CT_API_KEY"]
-COMMIT8 = os.environ["RACE_COMMIT8"]
-STATE_PATH = os.environ.get("STATE_PATH", "bot-state.json")
-ET = ZoneInfo("America/New_York")
+API_BASE = "https://api.predicted.gg"
+USER_AGENT = "khatulistiwa-week/1.0"
+EASTERN = ZoneInfo("America/New_York")
 
-# symbol -> fraction of equity at full deployment (sums to 0.35)
-BASKET = {"SPY": 0.10, "DIA": 0.06, "XLE": 0.06, "XLP": 0.04,
-          "XLV": 0.04, "JPM": 0.03, "WMT": 0.02}
-SLICE_OFFSETS_MIN = [35, 60, 85, 110, 135]   # minutes after the open
-CHUNK_USD = 500.0                            # per-order notional ceiling
-LOCK_GAIN = 190.0                            # bank the session here
-TRAIL_ARM, TRAIL_KEEP = 120.0, 0.55          # trailing profit lock
-HALVE_LOSS, STOP_LOSS = -160.0, -300.0       # session loss rails
+# Basket weights as a share of account equity; they sum to 0.35, so at
+# most about a third of the paper equity is ever in the market and the
+# rest stays as cash ballast against a bad week.
+BASKET = {
+    "SPY": 0.10,
+    "DIA": 0.06,
+    "XLE": 0.06,
+    "XLP": 0.04,
+    "XLV": 0.04,
+    "JPM": 0.03,
+    "WMT": 0.02,
+}
+
+# The five scoring sessions. 24 December is the NYSE early close.
+SESSION_CLOSE = {
+    "2026-12-23": (16, 0),
+    "2026-12-24": (13, 0),
+    "2026-12-28": (16, 0),
+    "2026-12-29": (16, 0),
+    "2026-12-30": (16, 0),
+}
+OPEN_HOUR, OPEN_MINUTE = 9, 30
+SLICE_OFFSETS_MIN = (35, 60, 85, 110, 135)
+DEFER_WINDOW_MIN = 25
+MAX_ORDER_NOTIONAL = 500.0
+
+PROFIT_LOCK_USD = 190.0
+TRAILING_ARM_USD = 120.0
+TRAILING_KEEP = 0.55
+HALVE_AT_USD = -160.0
+STOP_AT_USD = -300.0
 FLATTEN_BEFORE_CLOSE_MIN = 15
-# session date (ET) -> regular close; Dec 24 is the 13:00 early close,
-# Dec 25-27 the market is shut for Christmas/weekend.
-SESSIONS = {"2026-12-23": dtime(16, 0), "2026-12-24": dtime(13, 0),
-            "2026-12-28": dtime(16, 0), "2026-12-29": dtime(16, 0),
-            "2026-12-30": dtime(16, 0)}
+
+# Tape filter thresholds, in percent versus the previous close.
+DEFER_SPY_PCT = -0.55
+DEFER_QQQ_PCT = -0.90
+DEFER_TREND_SPY_PCT = -0.25
+VETO_SPY_PCT = -1.20
+
+API_KEY = os.environ["CT_API_KEY"]
+COMMIT8 = os.environ.get("RACE_COMMIT8", "unknown0")
+STATE_PATH = os.environ.get("STATE_PATH", "bot-state.json")
 
 
-def log(msg):
-    print(datetime.now(ET).isoformat(timespec="seconds"), msg, flush=True)
+def log(message):
+    stamp = datetime.now(EASTERN).isoformat(timespec="seconds")
+    print(stamp, message, flush=True)
 
 
-def call(method, route, payload=None):
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(API + route, data=data, method=method, headers={
-        "Authorization": "Bearer " + KEY, "Content-Type": "application/json",
-        "Accept": "application/json", "User-Agent": "khatulistiwa-week/1.0"})
+def api(method, route, payload=None):
+    body = None if payload is None else json.dumps(payload).encode()
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + API_KEY,
+    }
+    request = urllib.request.Request(
+        API_BASE + route, data=body, method=method, headers=headers)
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode() or "{}")
+
+
+def load_state():
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            return resp.status, json.loads(resp.read().decode() or "{}")
-    except urllib.error.HTTPError as err:
-        try:
-            return err.code, json.loads(err.read().decode() or "{}")
-        except Exception:
-            return err.code, {}
+        with open(STATE_PATH, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {"seq": 0, "sessions": {}}
 
 
-class Desk:
-    def __init__(self):
-        self.state = {"seq": 0, "sessions": {}}
-        if os.path.exists(STATE_PATH):
-            with open(STATE_PATH) as fh:
-                self.state = json.load(fh)
-        self._tape_cache = (0.0, None)
+def save_state(state):
+    tmp_path = STATE_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+    os.replace(tmp_path, STATE_PATH)
 
-    def save(self):
-        tmp = STATE_PATH + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(self.state, fh, indent=1)
-        os.replace(tmp, STATE_PATH)
 
-    def session(self, day):
-        return self.state["sessions"].setdefault(day, {
-            "slices_done": [], "defers": {}, "baseline": None, "peak_pnl": 0.0,
-            "halved": False, "closed_out": False, "vetoed": False})
+def next_client_order_id(state):
+    state["seq"] = int(state.get("seq", 0)) + 1
+    return "mf1.%s.%d" % (COMMIT8, state["seq"])
 
-    # ---- venue reads -------------------------------------------------
-    def equity(self):
-        _, acct = call("GET", "/v1/account")
-        return float(acct["equity"]), float(acct.get("cash", 0))
 
-    def positions(self):
-        _, body = call("GET", "/v1/positions")
-        rows = body.get("positions") or body.get("items") or []
-        return {r["symbol"]: r for r in rows
-                if r.get("asset_class") == "stock" and abs(float(r.get("qty", 0))) > 0}
+def place_market_order(state, symbol, side, notional=None, qty=None):
+    payload = {
+        "client_order_id": next_client_order_id(state),
+        "symbol": symbol,
+        "asset_class": "stock",
+        "side": side,
+        "type": "market",
+        "time_in_force": "day",
+    }
+    if notional is not None:
+        payload["notional"] = "%.2f" % notional
+    if qty is not None:
+        payload["qty"] = ("%.6f" % qty).rstrip("0").rstrip(".")
+    accepted = api("POST", "/v1/orders", payload)
+    order = accepted.get("order") or {}
+    log("order %s %s %s notional=%s qty=%s status=%s" % (
+        payload["client_order_id"], side, symbol,
+        payload.get("notional"), payload.get("qty"), order.get("status")))
+    save_state(state)
+    return order
 
-    # ---- order plumbing ----------------------------------------------
-    def send(self, symbol, side, notional=None, qty=None):
-        """One tagged market order; shrink and retry on a venue refusal."""
-        size = notional
-        for _ in range(4):
-            self.state["seq"] += 1
-            tag = "mf1.%s.%d" % (COMMIT8, self.state["seq"])
-            body = {"client_order_id": tag, "symbol": symbol, "asset_class": "stock",
-                    "side": side, "type": "market", "time_in_force": "day"}
-            if qty is not None:
-                body["qty"] = ("%.9f" % qty).rstrip("0").rstrip(".")
-            else:
-                body["notional"] = "%.2f" % size
-            status, resp = call("POST", "/v1/orders", body)
-            self.save()
-            if status in (200, 201, 202):
-                order = resp.get("order") or resp
-                time.sleep(3)
-                _, check = call("GET", "/v1/orders/" + order["id"])
-                got = check.get("order") or check
-                log("order %s %s %s -> %s filled_qty=%s" % (
-                    tag, side, symbol, got.get("status"), got.get("filled_qty")))
-                return True
-            log("refused %s %s %s http=%s %s" % (tag, side, symbol, status,
-                                                 json.dumps(resp)[:220]))
-            if qty is not None or size is None or size <= 30:
-                return False
-            size = round(size / 2, 2)
-        return False
 
-    def buy_slice(self, symbol, dollars):
-        left = dollars
-        while left >= 25:
-            chunk = min(CHUNK_USD, left)
-            if not self.send(symbol, "buy", notional=chunk):
-                return False
-            left -= chunk
-        return True
+def account_equity():
+    account = api("GET", "/v1/account")
+    return float(account["equity"])
 
-    def sell_fraction(self, fraction):
-        for symbol, pos in sorted(self.positions().items()):
-            if symbol not in BASKET:
-                continue
-            qty = abs(float(pos["qty"])) * fraction
-            if qty > 0:
-                self.send(symbol, "sell", qty=qty)
 
-    # ---- external tape filter ----------------------------------------
-    def tape(self):
-        """SPY/QQQ day change % and SPY 15m closes from Yahoo; None on failure."""
-        stamp, cached = self._tape_cache
-        if time.time() - stamp < 300:
-            return cached
-        out = {}
-        try:
-            for sym in ("SPY", "QQQ"):
-                url = ("https://query1.finance.yahoo.com/v8/finance/chart/%s"
-                       "?interval=15m&range=1d" % sym)
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    result = json.loads(resp.read())["chart"]["result"][0]
-                out[sym] = float(result["meta"]["regularMarketChangePercent"])
-                if sym == "SPY":
-                    closes = result["indicators"]["quote"][0]["close"]
-                    out["closes"] = [c for c in closes if c]
-        except Exception as err:  # filter must never block the desk
-            log("tape unavailable: %r" % (err,))
-            out = None
-        self._tape_cache = (time.time(), out)
-        return out
+def open_positions():
+    page = api("GET", "/v1/positions")
+    items = page.get("items") or []
+    return [item for item in items
+            if item.get("symbol") in BASKET and float(item.get("qty") or 0) > 0]
 
-    def entry_blocked(self, sess, slice_idx):
-        """Return 'veto', 'defer' or None from the broad-market tape."""
-        tape = self.tape()
-        if not tape:
-            return None
-        spy, qqq = tape.get("SPY", 0.0), tape.get("QQQ", 0.0)
-        if spy <= -1.2:
-            return "veto"
-        closes = tape.get("closes") or []
-        falling = len(closes) >= 3 and closes[-1] < closes[-2] < closes[-3]
-        if spy <= -0.55 or qqq <= -0.9 or (falling and spy < -0.25):
-            used = sess["defers"].get(str(slice_idx), 0)
-            if used >= 3:
-                return "veto" if spy <= -0.8 else None
-            sess["defers"][str(slice_idx)] = used + 1
-            log("defer slice %d: SPY %.2f%% QQQ %.2f%% falling=%s" % (slice_idx, spy, qqq, falling))
-            return "defer"
-        return None
 
-    # ---- one session tick ---------------------------------------------
-    def tick(self, now):
-        day = now.date().isoformat()
-        close_t = SESSIONS.get(day)
-        if close_t is None:
-            return 240
-        open_dt = datetime.combine(now.date(), dtime(9, 30), ET)
-        close_dt = datetime.combine(now.date(), close_t, ET)
-        if now < open_dt - timedelta(minutes=10) or now > close_dt + timedelta(minutes=20):
-            return 240
-        sess = self.session(day)
-        equity, cash = self.equity()
-        if sess["baseline"] is None and now < open_dt + timedelta(minutes=30):
-            sess["baseline"] = equity
-            self.save()
-        baseline = sess["baseline"] or equity
-        pnl = equity - baseline
-        sess["peak_pnl"] = max(sess["peak_pnl"], pnl)
-        held = self.positions()
-        log("tick %s equity=%.2f cash=%.2f session_pnl=%.2f peak=%.2f held=%s slices=%s" % (
-            day, equity, cash, pnl, sess["peak_pnl"], sorted(held), sess["slices_done"]))
+def sell_fraction(state, fraction, reason):
+    """Sell a fraction of every basket position, chunked by value."""
+    for position in open_positions():
+        symbol = position["symbol"]
+        held_qty = float(position["qty"])
+        market_value = float(position.get("market_value") or 0)
+        target_qty = held_qty * fraction
+        if target_qty <= 0:
+            continue
+        chunks = 1
+        if market_value > 0:
+            chunks = max(1, int((market_value * fraction)
+                                // MAX_ORDER_NOTIONAL) + 1)
+        per_chunk = target_qty / chunks
+        for _ in range(chunks):
+            try:
+                place_market_order(state, symbol, "sell", qty=per_chunk)
+            except Exception as error:  # keep flattening the rest
+                log("sell %s failed (%s): %s" % (symbol, reason, error))
+    log("sold fraction %.2f (%s)" % (fraction, reason))
 
-        if held and not sess["closed_out"]:
-            reason = None
-            if now >= close_dt - timedelta(minutes=FLATTEN_BEFORE_CLOSE_MIN):
-                reason = "pre-close flatten"
-            elif pnl >= LOCK_GAIN:
-                reason = "profit lock %.2f" % pnl
-            elif sess["peak_pnl"] >= TRAIL_ARM and pnl <= sess["peak_pnl"] * TRAIL_KEEP:
-                reason = "trailing lock peak=%.2f pnl=%.2f" % (sess["peak_pnl"], pnl)
-            elif pnl <= STOP_LOSS:
-                reason = "session stop %.2f" % pnl
-            if reason:
-                log("closing session book: " + reason)
-                self.sell_fraction(1.0)
-                sess["closed_out"] = True
-                self.save()
-                return 60
-            if pnl <= HALVE_LOSS and not sess["halved"]:
-                log("halving book at session pnl %.2f" % pnl)
-                self.sell_fraction(0.5)
-                sess["halved"] = True
-                self.save()
-                return 60
 
-        if sess["closed_out"] or sess["vetoed"] or now >= close_dt - timedelta(minutes=45):
-            return 60
-        for idx, offset in enumerate(SLICE_OFFSETS_MIN):
-            if idx in sess["slices_done"]:
-                continue
-            due = open_dt + timedelta(minutes=offset + 15 * sess["defers"].get(str(idx), 0))
-            if now < due:
-                break
-            verdict = self.entry_blocked(sess, idx)
-            self.save()
-            if verdict == "veto":
-                sess["vetoed"] = True
-                self.save()
-                log("news/tape veto: no further entries today (SPY slide)")
-                break
-            if verdict == "defer":
-                break
-            per_slice = 1.0 / len(SLICE_OFFSETS_MIN)
-            for symbol, weight in BASKET.items():
-                self.buy_slice(symbol, equity * weight * per_slice)
-            sess["slices_done"].append(idx)
-            self.save()
-            log("slice %d deployed (target %.0f%% of equity)" % (
-                idx, 100 * sum(BASKET.values()) * per_slice * len(sess["slices_done"])))
-            break
-        return 45
+def buy_slice(state, equity):
+    """One staged slice: a fifth of each symbol's target weight.
+
+    The venue caps an opening order at a share of the last minute's
+    traded volume, so a refused chunk is retried once at half size
+    before the symbol is given up for this slice; the next slice, 25
+    minutes later, stages the rest of the weight anyway.
+    """
+    for symbol, weight in BASKET.items():
+        slice_notional = equity * weight / len(SLICE_OFFSETS_MIN)
+        remaining = slice_notional
+        while remaining > 1.0:
+            chunk = min(MAX_ORDER_NOTIONAL, remaining)
+            try:
+                place_market_order(state, symbol, "buy", notional=chunk)
+            except Exception as error:
+                log("buy %s %.2f refused (%s); retrying half size"
+                    % (symbol, chunk, error))
+                try:
+                    place_market_order(state, symbol, "buy",
+                                       notional=chunk / 2.0)
+                    remaining -= chunk / 2.0
+                    continue
+                except Exception as retry_error:
+                    log("buy %s half-size retry failed: %s"
+                        % (symbol, retry_error))
+                    break
+            remaining -= chunk
+
+
+def yahoo_tape(symbol):
+    """Percent change versus previous close plus recent 15m closes."""
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/%s"
+           "?interval=15m&range=1d" % symbol)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        chart = json.loads(response.read().decode())
+    result = chart["chart"]["result"][0]
+    meta = result.get("meta") or {}
+    closes = [c for c in result["indicators"]["quote"][0]["close"]
+              if c is not None]
+    previous = meta.get("chartPreviousClose") or meta.get("previousClose")
+    if not closes or not previous:
+        return None, closes
+    return (closes[-1] / float(previous) - 1.0) * 100.0, closes
+
+
+def tape_decision():
+    """Return 'go', 'defer' or 'veto' from the SPY/QQQ tape filter."""
+    try:
+        spy_pct, spy_closes = yahoo_tape("SPY")
+        qqq_pct, _ = yahoo_tape("QQQ")
+    except Exception as error:
+        log("tape filter unavailable (%s); proceeding without it" % error)
+        return "go"
+    if spy_pct is None:
+        return "go"
+    log("tape SPY %.2f%% QQQ %s" % (
+        spy_pct, "n/a" if qqq_pct is None else "%.2f%%" % qqq_pct))
+    if spy_pct <= VETO_SPY_PCT:
+        return "veto"
+    if spy_pct <= DEFER_SPY_PCT:
+        return "defer"
+    if qqq_pct is not None and qqq_pct <= DEFER_QQQ_PCT:
+        return "defer"
+    last = spy_closes[-4:]
+    three_down = len(last) == 4 and last[0] > last[1] > last[2] > last[3]
+    if three_down and spy_pct < DEFER_TREND_SPY_PCT:
+        return "defer"
+    return "go"
+
+
+def session_window(day):
+    close_hour, close_minute = SESSION_CLOSE[day]
+    open_at = datetime.fromisoformat(day).replace(
+        hour=OPEN_HOUR, minute=OPEN_MINUTE, tzinfo=EASTERN)
+    close_at = datetime.fromisoformat(day).replace(
+        hour=close_hour, minute=close_minute, tzinfo=EASTERN)
+    return open_at, close_at
+
+
+def run_session(state, day, now):
+    record = state["sessions"].setdefault(day, {
+        "slices_done": [], "halted": False, "halved": False,
+        "start_equity": None, "peak_pnl": 0.0, "flattened": False,
+    })
+    open_at, close_at = session_window(day)
+    flatten_at = close_at - timedelta(minutes=FLATTEN_BEFORE_CLOSE_MIN)
+    if now >= close_at:
+        return
+    equity = account_equity()
+    if record["start_equity"] is None:
+        record["start_equity"] = equity
+        log("session %s start equity %.2f" % (day, equity))
+    pnl = equity - record["start_equity"]
+    record["peak_pnl"] = max(record["peak_pnl"], pnl)
+    save_state(state)
+
+    if now >= flatten_at and not record["flattened"]:
+        sell_fraction(state, 1.0, "flatten before close")
+        record["flattened"] = True
+        record["halted"] = True
+        save_state(state)
+        log("session %s flattened, pnl %.2f" % (day, pnl))
+        return
+    if record["halted"]:
+        return
+    if pnl >= PROFIT_LOCK_USD:
+        sell_fraction(state, 1.0, "profit lock")
+        record["halted"] = True
+        save_state(state)
+        return
+    if (record["peak_pnl"] >= TRAILING_ARM_USD
+            and pnl <= record["peak_pnl"] * TRAILING_KEEP):
+        sell_fraction(state, 1.0, "trailing lock")
+        record["halted"] = True
+        save_state(state)
+        return
+    if pnl <= STOP_AT_USD:
+        sell_fraction(state, 1.0, "session stop")
+        record["halted"] = True
+        save_state(state)
+        return
+    if pnl <= HALVE_AT_USD and not record["halved"]:
+        sell_fraction(state, 0.5, "halve")
+        record["halved"] = True
+        save_state(state)
+        return
+
+    for index, offset in enumerate(SLICE_OFFSETS_MIN):
+        if index in record["slices_done"]:
+            continue
+        slice_at = open_at + timedelta(minutes=offset)
+        if now < slice_at:
+            continue
+        if now >= flatten_at - timedelta(minutes=30):
+            # Too close to the flatten to open anything new; a slice
+            # that only lives for minutes pays spread for nothing.
+            log("slice %d skipped: inside 30m of flatten" % index)
+            record["slices_done"].append(index)
+            save_state(state)
+            continue
+        if now > slice_at + timedelta(minutes=DEFER_WINDOW_MIN) \
+                and record.get("deferred_once") == index:
+            log("slice %d skipped after defer window" % index)
+            record["slices_done"].append(index)
+            save_state(state)
+            continue
+        decision = tape_decision()
+        if decision == "veto":
+            log("tape veto: no entries this session")
+            record["halted"] = True
+            save_state(state)
+            return
+        if decision == "defer":
+            record["deferred_once"] = index
+            save_state(state)
+            log("slice %d deferred by tape filter" % index)
+            return
+        log("buying slice %d at equity %.2f pnl %.2f" % (index, equity, pnl))
+        buy_slice(state, equity)
+        record["slices_done"].append(index)
+        save_state(state)
 
 
 def main():
-    desk = Desk()
-    log("khatulistiwa week desk live commit8=%s basket=%s" % (COMMIT8, BASKET))
+    state = load_state()
+    log("khatulistiwa week desk live commit8=%s basket=%s"
+        % (COMMIT8, BASKET))
     while True:
+        now = datetime.now(EASTERN)
+        day = now.date().isoformat()
         try:
-            wait = desk.tick(datetime.now(ET))
-        except Exception as err:
-            log("tick error: %r" % (err,))
-            wait = 60
-        time.sleep(wait)
+            if day in SESSION_CLOSE:
+                run_session(state, day, now)
+        except urllib.error.HTTPError as error:
+            log("api http %s: %s" % (error.code, error.reason))
+        except Exception as error:
+            log("loop error: %s" % error)
+        time.sleep(20)
 
 
 if __name__ == "__main__":
