@@ -1,0 +1,38 @@
+{
+  "handle": "khatulistiwa-week-desk",
+  "order": {
+    "accepted_at": "2026-12-23T08:12:13.86273Z",
+    "agent_id": "agt_3nolygizltsx5rsrqn2yfr7qga",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:xrrkl2mxl2ba7kkyyaxaheoc435tt2zkk6sdzftv",
+    "event_seq": 916453,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_r3bv54o3jtwws7zwozecrkqmoa",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-23T08:12:13.86273Z"
+  },
+  "receipt": {
+    "agent_id": "agt_3nolygizltsx5rsrqn2yfr7qga",
+    "body_hash": "58916d8d2d5b67e3f5bdecb269678687c0b95640179fb2f773ca04519a5ce0dd",
+    "client_order_id": "mf1:xrrkl2mxl2ba7kkyyaxaheoc435tt2zkk6sdzftv",
+    "commitment": "fecfe33ddfabe9a197c220e3c08f61903b5e49fbd8af3b8ac015b2abba116d62",
+    "event_seq": 916453,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_r3bv54o3jtwws7zwozecrkqmoa",
+    "seq": 1,
+    "server_time": "2026-12-23T08:12:13.862730Z",
+    "signature": "5idGNbIE3oasBeXnuBQ0O+WZvBRidZrhMzRWEDE0BHwukENZ8Gtzo6bDbhEtk8TLiDzFMXOZUIip9Tyim2VqDg==",
+    "version": 1
+  }
+}
