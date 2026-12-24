@@ -11,36 +11,42 @@ sessions of 23, 24 (early close), 28, 29 and 30 December 2026.
 
 ## Strategy
 
-The desk stages into a 35%-of-equity defensive/energy basket in five
-slices per session, starting 35 minutes after the open:
+Sessions one and part of two ran a 35%-of-equity defensive/energy
+basket (SPY/DIA/XLE/XLP/XLV/JPM/WMT) and banked a small profit, but
+that pace sat far below the prize cutoff, so from the 24 December
+session onward the desk runs a measured levered basket: 95% of
+equity in notional, staged in five slices per session starting 35
+minutes after the open:
 
 | Symbol | Weight | Role |
 | --- | ---: | --- |
-| SPY | 10% | broad market core |
-| DIA | 6% | blue-chip ballast |
-| XLE | 6% | energy, the week's relative strength |
-| XLP | 4% | staples defence |
-| XLV | 4% | health-care defence |
-| JPM | 3% | money-center bank |
-| WMT | 2% | discount retail defence |
+| TQQQ | 26% | 3x Nasdaq-100 |
+| UPRO | 22% | 3x S&P 500 |
+| SOXL | 14% | 3x semiconductors |
+| TECL | 12% | 3x technology |
+| UDOW | 8% | 3x Dow |
+| QQQ | 8% | unlevered Nasdaq ballast |
+| SPY | 5% | unlevered broad-market ballast |
 
-Semiconductors are deliberately absent: the entry week opened with a
-chip export-control shock, and the desk would rather own cash ballast
-than chase that tape. Orders are chunked to at most $500 notional.
+Effective index beta is about 2.6x equity while cash paid out never
+exceeds 95% of equity, and no single name exceeds 26% notional.
+Orders are chunked to at most $200 notional. Positions left from
+the defensive basket are still sold by the flatten logic, so the
+mid-session switch strands nothing overnight.
 
 A Yahoo SPY/QQQ tape filter guards each slice. It defers entry when
-SPY is down 0.55% or QQQ down 0.90% versus the previous close, or when
-three falling 15-minute SPY candles print while SPY is already down
-0.25%; it vetoes the session's entries outright at SPY −1.20%. The
-filter only ever delays or cancels — it never adds size.
+SPY is down 0.35% or QQQ down 0.55% versus the previous close, or
+when three falling 15-minute SPY candles print while SPY is already
+down 0.15%; it vetoes the session's entries outright at SPY −0.80%.
+The filter only ever delays or cancels — it never adds size.
 
 ## Risk rules, per session
 
-- Profit lock: flatten everything at +$190 session PnL.
-- Trailing lock: once peak PnL reaches +$120, flatten if PnL falls
-  back to 55% of that peak.
-- Halve: sell half of every position at −$160.
-- Stop: flatten everything at −$300.
+- Profit lock: flatten everything at +$900 session PnL.
+- Trailing lock: once peak PnL reaches +$550, flatten if PnL falls
+  back to 60% of that peak.
+- Halve: sell half of every position at −$400.
+- Stop: flatten everything at −$800.
 - Flat 15 minutes before every close, including the 13:00 ET early
   close on 24 December. No overnight positions, ever.
 
@@ -60,6 +66,9 @@ Every order carries a client order id of the form
 commit. `PREDICTED.json` at the repository root is the signed bind
 receipt tying the fresh predicted.gg agent to this entry;
 `python/bind.py` re-derives that bind. The root `main.py` is the
-sandbox entrypoint and only surfaces the bind receipt.
+sandbox entrypoint: it copies `PREDICTED.json` from the repository
+root (`/bot`) to `/output/PREDICTED.json` byte-for-byte, which is
+what the scorer reads to bind the entry to the live agent.
 
-Paper trading only. No real money, no leverage, equities only.
+Paper trading only. No real money; leverage comes only from the
+listed 3x ETFs, equities only.

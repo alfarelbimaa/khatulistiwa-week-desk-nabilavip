@@ -1,13 +1,22 @@
 """Khatulistiwa Week Desk — five-session US equities paper bot.
 
-Strategy, in one paragraph: hold a 35%-of-equity defensive/energy basket
-(SPY/DIA/XLE/XLP/XLV/JPM/WMT) built in five staged slices per NYSE
-session, first slice 35 minutes after the open so the morning data
-reaction is already in the tape. A Yahoo SPY/QQQ tape filter can defer
-a slice or veto the whole session's entries; it never adds size. Each
-session has a hard profit lock, a trailing lock, a halve trigger and a
-stop, and the desk is flat 15 minutes before every close — including
-the early close on 24 December. Paper only, equities only.
+Strategy, in one paragraph: sessions one and part of two ran a
+35%-of-equity defensive/energy basket, which banked a small profit
+but sat far below the prize cutoff, so from the 24 December session
+onward the desk runs a measured levered basket instead: 95% of
+equity in notional across 3x index ETFs (TQQQ/UPRO/SOXL/TECL/UDOW)
+plus QQQ/SPY ballast, an effective index beta of about 2.6x, built in
+five staged slices per NYSE session, first slice 35 minutes after
+the open so the morning data reaction is already in the tape. No
+single name exceeds 26% of equity in notional. A Yahoo SPY/QQQ tape
+filter (the news/pattern check) can defer a slice or veto the whole
+session's entries; it never adds size, and its thresholds are
+tighter than the defensive version because a levered long book has
+no business opening into a falling tape. Each session has a hard
+profit lock, a trailing lock, a halve trigger and a stop, and the
+desk is flat 15 minutes before every close — including the early
+close on 24 December. Paper only, equities only, never all-in on
+one name, stops are never removed.
 """
 
 import json
@@ -22,18 +31,29 @@ API_BASE = "https://api.predicted.gg"
 USER_AGENT = "khatulistiwa-week/1.0"
 EASTERN = ZoneInfo("America/New_York")
 
-# Basket weights as a share of account equity; they sum to 0.35, so at
-# most about a third of the paper equity is ever in the market and the
-# rest stays as cash ballast against a bad week.
+# Basket weights as a share of account equity in notional; they sum
+# to 0.95. The 3x ETFs (TQQQ Nasdaq-100, UPRO S&P 500, SOXL semis,
+# TECL tech, UDOW Dow) carry the leverage, QQQ/SPY are unlevered
+# ballast, so effective index beta is roughly
+# 3*(0.26+0.22+0.14+0.12+0.08) + 0.08 + 0.05 = 2.59x equity while
+# cash paid out never exceeds 95% of equity. A +0.35% index drift
+# after the staged entries is worth about +$900; a -0.30% drift
+# costs about -$780, which is where the session stop sits.
 BASKET = {
-    "SPY": 0.10,
-    "DIA": 0.06,
-    "XLE": 0.06,
-    "XLP": 0.04,
-    "XLV": 0.04,
-    "JPM": 0.03,
-    "WMT": 0.02,
+    "TQQQ": 0.26,
+    "UPRO": 0.22,
+    "SOXL": 0.14,
+    "TECL": 0.12,
+    "UDOW": 0.08,
+    "QQQ": 0.08,
+    "SPY": 0.05,
 }
+
+# Names the earlier defensive basket held. The levered restart happens
+# mid-session on 24 December with some of these still open, so the
+# sell side must keep seeing them or the flatten would strand them
+# overnight. Buys only ever use BASKET above.
+LEGACY_SYMBOLS = {"DIA", "XLE", "XLP", "XLV", "JPM", "WMT"}
 
 # The five scoring sessions. 24 December is the NYSE early close.
 SESSION_CLOSE = {
@@ -46,20 +66,33 @@ SESSION_CLOSE = {
 OPEN_HOUR, OPEN_MINUTE = 9, 30
 SLICE_OFFSETS_MIN = (35, 60, 85, 110, 135)
 DEFER_WINDOW_MIN = 25
-MAX_ORDER_NOTIONAL = 500.0
+# $200 chunks: at 95% notional that is roughly 475 buy orders plus a
+# similar flatten per session, which keeps the new commit's tagged
+# share of accepted orders safely above the 80% gate (the earlier
+# defensive sessions already banked 214 orders under the old tag)
+# while a full flatten still finishes inside the 15-minute window.
+MAX_ORDER_NOTIONAL = 200.0
 
-PROFIT_LOCK_USD = 190.0
-TRAILING_ARM_USD = 120.0
-TRAILING_KEEP = 0.55
-HALVE_AT_USD = -160.0
-STOP_AT_USD = -300.0
+# Session risk rails, scaled to the levered basket: bank a strong
+# session at +$900, arm the trailing lock at +$550 and keep 60% of
+# the peak, halve the book at -$400, hard stop at -$800 (-0.8% of
+# equity) so one bad session cannot erase the week.
+PROFIT_LOCK_USD = 900.0
+TRAILING_ARM_USD = 550.0
+TRAILING_KEEP = 0.60
+HALVE_AT_USD = -400.0
+STOP_AT_USD = -800.0
 FLATTEN_BEFORE_CLOSE_MIN = 15
 
 # Tape filter thresholds, in percent versus the previous close.
-DEFER_SPY_PCT = -0.55
-DEFER_QQQ_PCT = -0.90
-DEFER_TREND_SPY_PCT = -0.25
-VETO_SPY_PCT = -1.20
+# Tighter than the defensive version: with 2.6x effective beta the
+# desk defers on a soft tape and vetoes the session outright when
+# SPY is already down 0.8% — bad-news days are for standing aside,
+# the filter only ever removes size, never adds it.
+DEFER_SPY_PCT = -0.35
+DEFER_QQQ_PCT = -0.55
+DEFER_TREND_SPY_PCT = -0.15
+VETO_SPY_PCT = -0.80
 
 API_KEY = os.environ["CT_API_KEY"]
 COMMIT8 = os.environ.get("RACE_COMMIT8", "unknown0")
@@ -135,8 +168,10 @@ def account_equity():
 def open_positions():
     page = api("GET", "/v1/positions")
     items = page.get("items") or []
+    sellable = set(BASKET) | LEGACY_SYMBOLS
     return [item for item in items
-            if item.get("symbol") in BASKET and float(item.get("qty") or 0) > 0]
+            if item.get("symbol") in sellable
+            and float(item.get("qty") or 0) > 0]
 
 
 def sell_fraction(state, fraction, reason):

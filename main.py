@@ -1,32 +1,50 @@
 #!/usr/bin/env python3.13
 """Sandbox entrypoint for the Khatulistiwa Week Desk entry.
 
-The live trading loop lives in python/main.py and runs against the
-predicted.gg paper venue; it needs a key and a market session, neither
-of which a sandbox has. What the sandbox can verify is the bind: this
-entrypoint reads PREDICTED.json beside it and prints the bound agent
-handle plus the resting bind order's id and status, nothing else.
+The scorer binds this entry to the live predicted.gg agent through
+PREDICTED.json, so the sandbox program's one job is to copy that file
+byte-for-byte from the repository root (/bot in the grader) into the
+output directory (/output in the grader), where the house reads the
+signed bind receipt and scores the agent's witnessed window. The live
+trading loop in python/main.py runs on our own infrastructure against
+the paper venue; it needs a key and a market session, neither of
+which a network-isolated sandbox has, so nothing else runs here.
+Running this twice produces byte-identical output, as required.
 """
 
-import json
 import os
+import shutil
 import sys
 
 
-def main():
+def locate_bind():
+    """Find PREDICTED.json: grader dir first, then beside this file."""
+    candidates = []
+    bot_dir = os.environ.get("MAKEFUN_BOT_DIR")
+    if bot_dir:
+        candidates.append(os.path.join(bot_dir, "PREDICTED.json"))
+    candidates.append("/bot/PREDICTED.json")
     here = os.path.dirname(os.path.abspath(__file__))
-    bind_path = os.path.join(here, "PREDICTED.json")
-    with open(bind_path, encoding="utf-8") as handle:
-        bind = json.load(handle)
-    order = bind.get("order") or {}
-    summary = {
-        "handle": bind.get("handle"),
-        "bind_order_id": order.get("id"),
-        "bind_order_status": order.get("status"),
-        "agent_id": order.get("agent_id"),
-    }
-    json.dump(summary, sys.stdout, indent=2, sort_keys=True)
-    sys.stdout.write("\n")
+    candidates.append(os.path.join(here, "PREDICTED.json"))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
+
+
+def main():
+    source = locate_bind()
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        destination = os.path.join(output_dir, "PREDICTED.json")
+        shutil.copyfile(source, destination)
+    except OSError as exc:
+        print("could not copy %s to %s: %s" % (source, output_dir, exc),
+              file=sys.stderr)
+        return 1
+    print("copied PREDICTED.json (%d bytes) to %s"
+          % (os.path.getsize(destination), destination))
     return 0
 
 
